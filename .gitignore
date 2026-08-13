@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local token
+.hall_aircon_token
+
+# OS
+.DS_Store
+
+# Experiment output
+data/
