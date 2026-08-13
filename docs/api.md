@@ -45,6 +45,13 @@ Notes:
   account's *default* aircon (set via `ac/default`). Each account has one.
 - The server enforces allowed ranges (e.g. temperature min/max) from its
   `app-config` endpoints.
+- **There is no mode control.** A full sweep of the app's decompiled code
+  found only these four keys; `mode` exists solely as a read-only field in
+  the `me` response (e.g. `cool`/`dry`/`fan_only`). Operating mode cannot be
+  changed via the API the app uses.
+- `fanstep`/`flap` control values (`"3"`, `"1"` above) come from static
+  analysis — the `me` response reports them as letters (`H`, `S`, …), so the
+  exact accepted values should be confirmed against a live unit once.
 
 ## Auth flows
 
