@@ -147,7 +147,10 @@ def serve(token_file: Path, data_dir: Path, host: str = "0.0.0.0", port: int = 8
                 elif path == "/api/status":
                     self._send(200, app.status())
                 elif path == "/api/readings":
-                    self._send(200, app.readings())
+                    query = urlparse(self.path).query
+                    params = dict(item.split("=", 1) for item in query.split("&") if "=" in item)
+                    limit = max(1, min(int(params.get("limit", 720)), 2000))
+                    self._send(200, app.readings(limit))
                 else:
                     self._send(404, {"error": {"code": "NOT_FOUND", "message": "not found"}})
             except Exception as exc:
