@@ -346,6 +346,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--out", type=Path, default=None)
     sp.set_defaults(fn=lambda a: _plot(a.csv, a.out or a.csv.with_suffix(".png")))
 
+    from .web_app import serve as _serve_web
+
+    sp = sub.add_parser("web", help="start LAN web controller and temperature monitor")
+    sp.add_argument("--host", default="0.0.0.0")
+    sp.add_argument("--port", type=int, default=8080)
+    sp.add_argument("--data-dir", type=Path, default=Path("~/.hall-aircon-web").expanduser())
+    sp.set_defaults(fn=lambda a: _serve_web(a.token_file, a.data_dir, a.host, a.port))
+
     return p
 
 

@@ -1,0 +1,16 @@
+[Unit]
+Description=Hall Aircon LAN Web Panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rsbp
+WorkingDirectory=/home/rsbp/hall-aircon-client/client
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/rsbp/.local/bin/uv run --project /home/rsbp/hall-aircon-client/client hall-aircon web --host 0.0.0.0 --port 8080 --data-dir /home/rsbp/.hall-aircon-web
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

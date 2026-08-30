@@ -90,6 +90,16 @@ uv run hall-aircon logout
 
 定时动作支持：`on`、`off`、`temp:26`、`fan:3`、`flap:1`。长期运行建议配合 `nohup` / launchd / systemd。
 
+### 局域网 Web 面板
+
+启动局域网控制面板、温度曲线和滞回控温：
+
+```bash
+uv run hall-aircon web --host 0.0.0.0 --port 8080
+```
+
+然后访问 `http://树莓派地址:8080`。面板默认每 30 秒刷新状态，后台按配置间隔采集温度；控温逻辑在目标温度上下回差之外自动开关空调。该面板没有额外登录层，只适合放在可信局域网内。
+
 ### 实验工具
 
 ```bash
