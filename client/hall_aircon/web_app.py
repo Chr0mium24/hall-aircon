@@ -157,11 +157,27 @@ class AirconWebApp:
             raise ValueError(f"unsupported action: {action}")
         return {"data": result}
 
-    def readings(self, limit: int = 720) -> dict[str, Any]:
+    def readings(self, limit: int = 720, since: str | None = None, until: str | None = None) -> dict[str, Any]:
         if not self.readings_file.exists():
             return {"data": []}
-        lines = self.readings_file.read_text().splitlines()[-limit:]
-        return {"data": [json.loads(line) for line in lines]}
+        lines = self.readings_file.read_text().splitlines()
+        if since or until:
+            start = _parse_iso(since) if since else None
+            end = _parse_iso(until) if until else None
+            out: list[dict[str, Any]] = []
+            for line in lines:
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ts = _parse_iso(row.get("time"))
+                if ts is None:
+                    continue
+                if (start and ts < start) or (end and ts >= end):
+                    continue
+                out.append(row)
+            return {"data": out[-20000:]}
+        return {"data": [json.loads(line) for line in lines[-limit:]]}
 
     # ---------- monitor loop ----------
 
@@ -239,6 +255,17 @@ class AirconWebApp:
         self.stop_event.set()
 
 
+def _parse_iso(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp; naive values are read as UTC."""
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def serve(token_file: Path, data_dir: Path, host: str = "0.0.0.0", port: int = 8080) -> None:
     app = AirconWebApp(token_file, data_dir)
 
@@ -261,8 +288,11 @@ def serve(token_file: Path, data_dir: Path, host: str = "0.0.0.0", port: int = 8
                 elif path == "/api/readings":
                     query = urlparse(self.path).query
                     params = dict(item.split("=", 1) for item in query.split("&") if "=" in item)
-                    limit = max(1, min(int(params.get("limit", 720)), 2000))
-                    self._send(200, app.readings(limit))
+                    if "from" in params or "to" in params:
+                        self._send(200, app.readings(since=params.get("from"), until=params.get("to")))
+                    else:
+                        limit = max(1, min(int(params.get("limit", 720)), 2000))
+                        self._send(200, app.readings(limit))
                 else:
                     self._send(404, {"error": {"code": "NOT_FOUND", "message": "not found"}})
             except Exception as exc:
