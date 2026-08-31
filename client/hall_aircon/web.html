@@ -90,6 +90,7 @@
         <div class="range"><button class="btn secondary small active" data-range="2h">2小时</button><button class="btn secondary small" data-range="4h">4小时</button><button class="btn secondary small" data-range="12h">12小时</button><input type="date" id="chart-from" title="开始日期"><span class="range-sep">→</span><input type="date" id="chart-to" title="结束日期"><button class="btn secondary small" data-range-apply>查该日期</button></div>
       </div>
       <div id="chart" class="chart"></div>
+      <p class="notice">蓝底带 = 空调运行中；曲线为室温滑动平均。滚轮缩放，拖底部滑块回看（预载最近 48 小时）。</p>
       <p id="chart-empty" class="notice" hidden>该时间范围还没有温度记录。</p>
     </section>
 
@@ -154,13 +155,22 @@
       const last=thermostat.last_action?`上次自动操作：${thermostat.last_action==='on'?'开机':'关机'} ${formatTime(thermostat.last_action_at)}`:'从未自动操作';
       $('thermostat-meta').textContent=`生效时段 ${thermostat.window}${(thermostat.enabled&&!thermostat.in_window)?' · 时段外暂停控制，时段结束会关掉控温开启的空调':''} · ${last}`}
     /* ---------- 图表 ---------- */
+    let raw=[];let userZoomed=false;const SPANS={'2h':7200e3,'4h':14400e3,'12h':43200e3};
     async function loadReadings(){if(chartRange==='custom'){const f=$('chart-from').value,t=$('chart-to').value;if(!f||!t)return null;const s=new Date(f+'T00:00:00'),e=new Date(t+'T23:59:59');return(await api(`/api/readings?from=${s.toISOString()}&to=${e.toISOString()}`)).data}
-      return(await api(`/api/readings?limit=${RANGES[chartRange]}`)).data}
+      const now=Date.now();return(await api(`/api/readings?from=${new Date(now-48*3600e3).toISOString()}&to=${new Date(now).toISOString()}`)).data}
     function movingAverage(ts,win){const half=win>>1;return ts.map((_,i)=>{let s=0,n=0;for(let j=Math.max(0,i-half);j<=Math.min(ts.length-1,i+half);j++){s+=ts[j];n++}return n?+(s/n).toFixed(2):null})}
     function fmtDot(ms){return new Date(ms).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})}
-    function draw(rows){if(!rows)return;const valid=rows.filter(row=>Number.isFinite(+row.temperature)).map(row=>({t:+new Date(row.time),v:+row.temperature})).filter(p=>!Number.isNaN(p.t)).sort((a,b)=>a.t-b.t);$('chart-empty').hidden=valid.length>0;if(!valid.length){if(chart)chart.clear();return}
-      if(!chart)chart=echarts.init($('chart'));const temps=valid.map(p=>p.v);const win=Math.max(5,2*Math.floor(temps.length/40)+1);const ma=movingAverage(temps,win);const points=valid.map((p,i)=>[p.t,ma[i]]);
-      chart.setOption({animationDuration:400,grid:{left:46,right:18,top:16,bottom:58},tooltip:{trigger:'axis',backgroundColor:'#17243a',borderColor:'#2d496e',textStyle:{color:'#eef5ff'},formatter:ps=>{const p=ps[0];const t=Array.isArray(p.value)?p.value[0]:p.axisValue;return `${fmtDot(t)}<br><b>${p.value[1]}°C</b> <span style="color:#8fa3c0">滑动平均</span>`}},xAxis:{type:'time',axisLine:{lineStyle:{color:'#2b405e'}},axisLabel:{color:'#8fa3c0',fontSize:11,hideOverlap:true,formatter:v=>fmtDot(v)},axisTick:{show:false}},yAxis:{type:'value',scale:true,axisLabel:{color:'#8fa3c0',formatter:'{value}°'},splitLine:{lineStyle:{color:'#ffffff0d'}}},dataZoom:[{type:'inside'},{type:'slider',height:20,bottom:8,left:46,right:18}],toolbox:{right:12,top:2,iconStyle:{borderColor:'#8fa3c0'},feature:{dataZoom:{yAxisIndex:'none',title:{zoom:'拖选区域放大',back:'还原缩放'}},restore:{title:'全部还原'}}},series:[{name:'室温',type:'line',smooth:true,symbol:'none',data:points,lineStyle:{width:3,color:'#49d7d0'},areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'#49d7d044'},{offset:1,color:'#49d7d000'}])}}]},true)}
+    function setRaw(rows){raw=rows.filter(row=>Number.isFinite(+row.temperature)).map(row=>({t:+new Date(row.time),v:+row.temperature,p:row.power===1})).filter(o=>!Number.isNaN(o.t)).sort((a,b)=>a.t-b.t)}
+    function onBands(){const out=[];let s=null;for(const o of raw){if(o.p&&s==null)s=o.t;if(!o.p&&s!=null){out.push([{xAxis:s},{xAxis:o.t}]);s=null}}if(s!=null)out.push([{xAxis:s},{xAxis:raw[raw.length-1].t}]);return out}
+    function lineData(t0,t1){const pad=(t1-t0);const inView=raw.filter(o=>o.t>=t0-pad&&o.t<=t1+pad);const win=Math.max(5,Math.round(inView.length/12));const ma=movingAverage(inView.map(o=>o.v),win);return inView.map((o,i)=>[o.t,ma[i]])}
+    function chartCommon(){return{animationDuration:300,grid:{left:46,right:18,top:16,bottom:58},tooltip:{trigger:'axis',backgroundColor:'#17243a',borderColor:'#2d496e',textStyle:{color:'#eef5ff'},formatter:ps=>{const p=ps[0];const t=Array.isArray(p.value)?p.value[0]:p.axisValue;return `${fmtDot(t)}<br><b>${p.value[1]}°C</b> <span style="color:#8fa3c0">滑动平均</span>`}},xAxis:{type:'time',axisLine:{lineStyle:{color:'#2b405e'}},axisLabel:{color:'#8fa3c0',fontSize:11,hideOverlap:true,formatter:v=>fmtDot(v)},axisTick:{show:false}},yAxis:{type:'value',scale:true,axisLabel:{color:'#8fa3c0',formatter:'{value}°'},splitLine:{lineStyle:{color:'#ffffff0d'}}},dataZoom:[{type:'inside'},{type:'slider',height:20,bottom:8,left:46,right:18}],series:[{name:'室温',type:'line',smooth:true,symbol:'none',data:[],lineStyle:{width:3,color:'#49d7d0'},areaStyle:{color:new echarts.graphic.LinearGradient(0,0,0,1,[{offset:0,color:'#49d7d044'},{offset:1,color:'#49d7d000'}])},markArea:markAreaOption()}]}}
+    function setupZoom(){let t=null;chart.on('datazoom',()=>{userZoomed=true;clearTimeout(t);t=setTimeout(()=>{const dz=chart.getOption().dataZoom[0];const x0=raw[0].t,x1=raw[raw.length-1].t;const a=x0+(x1-x0)*(dz.start??0)/100,b=x0+(x1-x0)*(dz.end??100)/100;chart.setOption({series:[{name:'室温',data:lineData(a,b),markArea:markAreaOption()}]})},150)})}
+    function markAreaOption(){return{silent:true,itemStyle:{color:'#2880dc17'},label:{show:false},data:onBands()}}
+    function draw(rows){if(!rows)return;setRaw(rows);$('chart-empty').hidden=raw.length>0;if(!raw.length){if(chart)chart.clear();return}
+      if(!chart){chart=echarts.init($('chart'));setupZoom()}
+      if(userZoomed){const dz=chart.getOption().dataZoom[0];const x0=raw[0].t,x1=raw[raw.length-1].t;const t0=x0+(x1-x0)*(dz.start??0)/100,t1=x0+(x1-x0)*(dz.end??100)/100;chart.setOption({series:[{name:'室温',data:lineData(t0,t1),markArea:markAreaOption()}]});return}
+      let t0,t1;if(chartRange==='custom'){t0=raw[0].t;t1=raw[raw.length-1].t}else{const span=SPANS[chartRange];t1=raw[raw.length-1].t;t0=Math.max(raw[0].t,t1-span)}
+      const base=chartCommon();base.series[0].data=lineData(t0,t1);base.dataZoom=[{type:'inside',startValue:t0,endValue:t1},{type:'slider',height:20,bottom:8,left:46,right:18,startValue:t0,endValue:t1}];chart.setOption(base,true)}
     /* ---------- 刷新 ---------- */
     async function refresh(){try{const status=await api('/api/status');const data=status.data;const config=status.config;const ok=!!data.ok;curPower=ok&&data.power===1;
       $('connection-dot').classList.toggle('error',!ok);$('updated').textContent=ok?formatTime(data.time):'连接异常';
@@ -172,8 +182,8 @@
       const pb=$('power-btn');pb.classList.toggle('on',curPower);pb.classList.toggle('off',!curPower);pb.disabled=!ok;
       if(Number.isFinite(+data.setpoint))curSetpoint=+data.setpoint;$('stepper-temp').textContent=`${data.setpoint??'--'}°`;
       updateThermostat(status.thermostat,config);draw(await loadReadings())}catch(error){$('connection-dot').classList.add('error');$('updated').textContent='连接异常';$('state').textContent=error.message}}
-    document.querySelectorAll('[data-range]').forEach(button=>button.addEventListener('click',()=>{chartRange=button.dataset.range;document.querySelectorAll('[data-range]').forEach(item=>item.classList.toggle('active',item===button));refresh()}));
-    document.querySelector('[data-range-apply]').addEventListener('click',()=>{if(!$('chart-from').value||!$('chart-to').value){setNotice('请先选择开始和结束日期',true);return}chartRange='custom';document.querySelectorAll('[data-range]').forEach(item=>item.classList.remove('active'));refresh()});
+    document.querySelectorAll('[data-range]').forEach(button=>button.addEventListener('click',()=>{chartRange=button.dataset.range;userZoomed=false;document.querySelectorAll('[data-range]').forEach(item=>item.classList.toggle('active',item===button));refresh()}));
+    document.querySelector('[data-range-apply]').addEventListener('click',()=>{if(!$('chart-from').value||!$('chart-to').value){setNotice('请先选择开始和结束日期',true);return}chartRange='custom';userZoomed=false;document.querySelectorAll('[data-range]').forEach(item=>item.classList.remove('active'));refresh()});
     window.addEventListener('resize',()=>chart?.resize());refresh();setInterval(refresh,30000);
   </script>
 </body>
