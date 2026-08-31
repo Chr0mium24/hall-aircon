@@ -1,10 +1,17 @@
-"""Small LAN-only web controller and thermostat monitor."""
+"""LAN-only web controller, temperature monitor and hysteresis thermostat.
+
+The thermostat decision logic lives in thermostat_core (pure, testable); this
+module only handles config persistence, sampling and executing decisions.
+
+web-config.json layout:
+    {<config keys>, "thermostat_state": {last_action, last_action_at, external_on}}
+"""
 
 from __future__ import annotations
 
 import json
 import threading
-import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,6 +19,49 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .client import HallAirconClient, HallAirconError, load_token
+from . import thermostat_core as core
+
+DEFAULTS: dict[str, Any] = {
+    "thermostat_enabled": False,
+    "target": 28.0,
+    "hysteresis": 1.0,
+    "setpoint": 24.0,
+    "interval": 60.0,
+    "min_on_minutes": 5.0,
+    "min_off_minutes": 10.0,
+    "active_start": core.DEFAULT_WINDOW_START,
+    "active_end": core.DEFAULT_WINDOW_END,
+}
+FLOAT_KEYS = ("target", "hysteresis", "setpoint", "interval", "min_on_minutes", "min_off_minutes")
+FLOAT_LIMITS = {
+    "target": (16.0, 35.0),
+    "hysteresis": (0.5, 8.0),
+    "setpoint": (16.0, 30.0),
+    "interval": (15.0, 3600.0),
+    "min_on_minutes": (0.0, 720.0),
+    "min_off_minutes": (0.0, 720.0),
+}
+TIME_KEYS = ("active_start", "active_end")
+
+
+def _coerce(key: str, value: Any) -> Any:
+    if key == "thermostat_enabled":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        raise ValueError(f"{key} must be a boolean")
+    if key in FLOAT_KEYS:
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{key} must be a number") from exc
+        low, high = FLOAT_LIMITS[key]
+        return min(high, max(low, number))
+    if key in TIME_KEYS:
+        core.parse_hhmm(value)  # raises ValueError on bad format
+        return str(value).strip()
+    raise ValueError(f"unknown config key: {key}")
 
 
 class AirconWebApp:
@@ -22,34 +72,50 @@ class AirconWebApp:
         self.readings_file = data_dir / "readings.jsonl"
         self.config_file = data_dir / "web-config.json"
         self.lock = threading.RLock()
-        self.config = self._load_config()
+        self.config, self.tstate = self._load_config()
         self.latest: dict[str, Any] = {"ok": False, "error": "尚未采集"}
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._monitor, daemon=True)
+        self._prev_power: bool | None = None
+        self._acted_prev = False
 
-    def _load_config(self) -> dict[str, Any]:
-        defaults = {
-            "thermostat_enabled": False,
-            "target": 28.0,
-            "hysteresis": 1.0,
-            "setpoint": 24.0,
-            "interval": 60.0,
-            "min_on_minutes": 5.0,
-            "min_off_minutes": 10.0,
-        }
+    # ---------- config ----------
+
+    def _load_config(self) -> tuple[dict[str, Any], core.ThermostatState]:
+        config = dict(DEFAULTS)
+        state = core.ThermostatState()
         try:
-            defaults.update(json.loads(self.config_file.read_text()))
+            raw = json.loads(self.config_file.read_text())
         except (FileNotFoundError, json.JSONDecodeError):
-            pass
-        return defaults
+            raw = {}
+        nested = raw.pop("thermostat_state", None) or {}
+        for key in DEFAULTS:
+            if key not in raw:
+                continue
+            try:
+                config[key] = _coerce(key, raw[key])
+            except ValueError:
+                config[key] = DEFAULTS[key]  # fall back rather than crash on stale data
+        state.last_action = (nested.get("last_action") or None) if nested.get("last_action") in ("on", "off") else None
+        state.last_action_at = float(nested["last_action_at"]) if isinstance(nested.get("last_action_at"), (int, float)) else None
+        state.external_on = bool(nested.get("external_on", False))
+        return config, state
+
+    def _write_config(self) -> None:
+        self.config_file.write_text(json.dumps(
+            {**self.config, "thermostat_state": asdict(self.tstate)}, indent=2,
+        ))
 
     def save_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        clean: dict[str, Any] = {}
         with self.lock:
-            for key in ("thermostat_enabled", "target", "hysteresis", "setpoint", "interval", "min_on_minutes", "min_off_minutes"):
-                if key in patch:
-                    self.config[key] = bool(patch[key]) if key == "thermostat_enabled" else float(patch[key])
-            self.config_file.write_text(json.dumps(self.config, indent=2))
+            for key, value in patch.items():
+                clean[key] = _coerce(key, value)  # raises -> HTTP 400
+            self.config.update(clean)
+            self._write_config()
             return dict(self.config)
+
+    # ---------- API helpers ----------
 
     def client(self) -> HallAirconClient:
         token = load_token(self.token_file)
@@ -59,7 +125,23 @@ class AirconWebApp:
 
     def status(self) -> dict[str, Any]:
         with self.lock:
-            return {"data": self.latest, "config": dict(self.config)}
+            state = asdict(self.tstate)
+            config = dict(self.config)
+            try:
+                in_window = core.in_active_window(datetime.now().astimezone(), config["active_start"], config["active_end"])
+            except ValueError:
+                in_window = True
+            thermostat = {
+                "enabled": config["thermostat_enabled"],
+                "in_window": in_window,
+                "window": f'{config["active_start"]}–{config["active_end"]}',
+                "last_action": state["last_action"],
+                "last_action_at": (
+                    datetime.fromtimestamp(state["last_action_at"], tz=timezone.utc).isoformat()
+                    if state["last_action_at"] is not None else None
+                ),
+            }
+            return {"data": self.latest, "config": config, "thermostat": thermostat}
 
     def control(self, action: str, value: Any = None) -> dict[str, Any]:
         c = self.client()
@@ -81,7 +163,10 @@ class AirconWebApp:
         lines = self.readings_file.read_text().splitlines()[-limit:]
         return {"data": [json.loads(line) for line in lines]}
 
+    # ---------- monitor loop ----------
+
     def _monitor(self) -> None:
+        """Sample current state; optionally run one thermostat tick."""
         while not self.stop_event.is_set():
             try:
                 acs = self.client().get_aircons()
@@ -99,26 +184,53 @@ class AirconWebApp:
                     self.latest = {"ok": True, **sample}
                     self.readings_file.open("a").write(json.dumps(sample) + "\n")
                     config = dict(self.config)
+                power_on = ac.get("power") == 1
+                acted = False
                 if config["thermostat_enabled"]:
-                    self._thermostat(ac, config)
+                    acted = self._tick(ac, config)
+                # detect a manual 0 -> 1 transition (not caused by us) so that
+                # window-end shutdown never touches manual sessions
+                if self._prev_power is None:
+                    self.tstate.external_on = power_on and self.tstate.last_action != "on"
+                elif power_on and self._prev_power is False and not acted:
+                    self.tstate.external_on = True
+                self._prev_power = power_on
+                self._acted_prev = acted
             except Exception as exc:  # keep the LAN panel alive across API failures
+                self._prev_power = None
                 with self.lock:
                     self.latest = {"ok": False, "error": str(exc), "time": datetime.now(timezone.utc).isoformat()}
             self.stop_event.wait(float(self.config.get("interval", 60)))
 
-    def _thermostat(self, ac: dict[str, Any], config: dict[str, Any]) -> None:
-        current = ac.get("current_temperature")
-        if current is None:
-            return
-        current = float(current)
-        target = float(config["target"])
-        hysteresis = float(config["hysteresis"])
-        power_on = ac.get("power") == 1
-        if not power_on and current > target + hysteresis:
-            self.client().power_on()
-            self.client().set_temperature(config["setpoint"])
-        elif power_on and current < target - hysteresis:
-            self.client().power_off()
+    def _tick(self, ac: dict[str, Any], config: dict[str, Any]) -> bool:
+        """Run one control decision and execute it if any. Returns True on action."""
+        decision = core.decide(
+            now=datetime.now().astimezone(),
+            temp=ac.get("current_temperature"),
+            power_on=ac.get("power") == 1,
+            target=config["target"],
+            hysteresis=config["hysteresis"],
+            window_start=config["active_start"],
+            window_end=config["active_end"],
+            min_on_minutes=config["min_on_minutes"],
+            min_off_minutes=config["min_off_minutes"],
+            state=self.tstate,
+        )
+        if decision.action is None:
+            return False
+        c = self.client()
+        if decision.action == "on":
+            c.power_on()
+            c.set_temperature(config["setpoint"])
+        else:
+            c.power_off()
+        with self.lock:
+            self.tstate.last_action = decision.action
+            self.tstate.last_action_at = datetime.now().astimezone().timestamp()
+            if decision.action == "on":
+                self.tstate.external_on = False
+            self._write_config()
+        return True
 
     def start(self) -> None:
         self.thread.start()

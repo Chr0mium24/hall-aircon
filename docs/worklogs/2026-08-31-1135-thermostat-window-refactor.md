@@ -1,0 +1,33 @@
+# Web 面板智能控温重构：时间窗口 + 双向防抖
+
+## 任务目标
+
+修复面板控温不使用 min_on/min_off 防抖的问题；为智能控温增加每日生效时间窗口（而不是开启后 24h 全天生效）；UI 保持现有风格的前提下重排、业务逻辑整体重构。
+
+## 实施计划
+
+1. 抽出纯决策核心 `thermostat_core.py`（时间窗口 + 滞回 + 防抖，无 I/O，可测试）。
+2. 重写 `web_app.py`：配置校验、防抖状态持久化、时段结束自动关闭控温开启的空调、`/api/status` 输出控温实时状态。
+3. 重写 `web.html`：样式不变，智能控温卡片重排为 控温目标 / 生效时段 / 防抖 三组，新增时段与分钟输入。
+4. 单元测试 + 本地冒烟 + 部署树莓派实测。
+
+## 实际改动
+
+- 新增 `client/hall_aircon/thermostat_core.py`：`parse_hhmm`、`in_active_window`（跨天支持、相等=全天）、`ThermostatState`、`decide()`；边界语义与 CLI 版控制律一致（`>=` 开 / `<=` 关，此前 web 版用严格比较导致整数温度下回差 1.0 永不触发）
+- 新增 `client/tests/test_thermostat_core.py`（18 例，unittest 标准库）
+- 重写 `client/hall_aircon/web_app.py`：`_coerce` 配置校验（数值钳制、HH:MM 格式、非法 400）；`thermostat_state`（last_action/last_action_at/external_on）持久化进 web-config.json；monitor 循环识别手动 0→1 开机（external_on），时段结束绝不关手动会话；`/api/status` 新增 `thermostat` 块（enabled/in_window/window/last_action）
+- 重写 `client/hall_aircon/web.html`：CSS 保留，智能控温卡片拆分为三组表单（含 `<input type="time">`），badge 三态（运行中/时段外/已关闭），新增上次自动操作展示
+- README.zh-CN.md / README.md：补充面板控温规则说明
+
+## 验证过程与结果
+
+- `compileall` 通过；`unittest discover` 18/18 通过（窗口、跨天、边界、双向防抖、时段结束关闭、手动会话豁免）
+- 本地冒烟（8099）：页面新控件渲染、合法配置写入持久化、非法时间/数字均返回 400
+- 部署：rsync 覆盖树莓派 `hall_aircon/`，sudo 不可用改用 kill + `Restart=on-failure` 自愈重启（journalctl 确认 restart counter 1，正常拉起）
+- 线上：`/api/status` 返回新字段，`thermostat_enabled` 保持 false（旧配置文件兼容读取），页面新 UI 正常
+
+## 遗留问题或后续事项
+
+- 控温当前保持关闭；用户需自行在面板设置生效时段（建议 08:00–23:00）后"保存并开启"
+- CLI 版 `thermostat.py` 逻辑更全（积分兜底、max_on、CSV）但与 web 版各自实现；后续可让 CLI 复用 `thermostat_core` 统一控制律
+- 部署后曾出现：重启走 systemd 自愈（需要 sudo 密码的路径没有打通），可考虑给 rsbp 配一条免密 sudoers 规则

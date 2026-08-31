@@ -90,6 +90,22 @@ uv run hall-aircon logout
 
 Schedule actions: `on`, `off`, `temp:26`, `fan:3`, `flap:1`. For long-running schedules, run under `nohup`, launchd, or systemd.
 
+### LAN web panel
+
+Start a LAN-only control panel with a temperature chart and a smart thermostat:
+
+```bash
+uv run hall-aircon web --host 0.0.0.0 --port 8080
+```
+
+Then open `http://<raspberry-pi>:8080`. The panel refreshes status every 30 s and samples temperature in the background at a configurable interval (default 60 s). Thermostat rules:
+
+- **Active window**: control decisions only run inside the configured daily time window (overnight windows supported, e.g. 22:00–07:00; equal times = all day). When the window ends, the AC is shut down if the thermostat started it; manual sessions are left untouched
+- **Hysteresis band**: room temp ≥ target + hysteresis turns the AC on (cooling to the setpoint), temp ≤ target − hysteresis turns it off
+- **Two-sided debounce**: `min on` / `min off` minutes suppress opposite actions after every switch, preventing rapid cycling
+
+Config values are validated server-side and thermostat state (last action, timestamps) is persisted to `web-config.json` so debouncing survives restarts. The panel has no extra auth layer — keep it on a trusted LAN.
+
 ### Experiment tools
 
 ```bash
